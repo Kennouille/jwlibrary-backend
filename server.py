@@ -1,6 +1,6 @@
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 import zipfile
 import sqlite3
@@ -38,6 +38,21 @@ app = Flask(__name__)
 app.config['PROPAGATE_EXCEPTIONS'] = True
 CORS(app, origins=["https://jwmerge.netlify.app"])
 
+# ─── VERSION DU SERVEUR ───────────────────────────────────────────────────────
+# À incrémenter à chaque déploiement important. Pour vérifier que le serveur
+# en ligne utilise bien la dernière version, ouvrir dans le navigateur :
+#   https://web-production-a18d.up.railway.app/version
+# (ou l'URL de ton service Render/Railway) : la page doit afficher
+# "version": "2.0.0" et le résumé du correctif du 27/12/2026.
+APP_VERSION = "2.0.0"
+APP_VERSION_DATE = "2026-12-27"
+APP_VERSION_NOTES = (
+    "Correctif fusion JW Library : les 23 triggers LastModified et "
+    "PRAGMA user_version (schemaVersion) de la sauvegarde d'origine sont "
+    "recopiés dans la base fusionnée ; LastModified est écrit au format "
+    "UTC ...Z ; contrôle qualité avant livraison du fichier."
+)
+
 UPLOAD_FOLDER = "uploads"
 EXTRACT_FOLDER = "extracted"
 
@@ -46,8 +61,153 @@ os.makedirs(EXTRACT_FOLDER, exist_ok=True)
 
 
 def get_current_local_iso8601():
-    now_local = datetime.datetime.now()
-    return now_local.strftime("%Y-%m-%dT%H:%M:%S")
+    # CORRECTION (27/12/2026) : JW Library écrit LastModified au format UTC
+    # "AAAA-MM-JJTHH:MM:SSZ" (celui des triggers : strftime('%Y-%m-%dT%H:%M:%SZ','now')).
+    # L'ancien code écrivait l'heure locale du serveur sans le "Z".
+    now_utc = datetime.now(timezone.utc)
+    return now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def to_jw_lastmodified(value):
+    """Normalise une date en format JW Library : AAAA-MM-JJTHH:MM:SSZ (UTC).
+
+    Accepte les formats rencontrés jusqu'ici :
+      - "2026-12-25T18:27"        (champ datetime-local de la page, heure locale)
+      - "2026-12-25T18:27:00"     (idem, secondes ajoutées côté serveur)
+      - "2026-12-25T18:27:00Z"    (déjà au bon format)
+      - "2026-12-25T18:27:00+01:00" (avec décalage explicite)
+    Les valeurs sans fuseau sont interprétées comme l'heure locale de
+    l'utilisateur (celle saisie dans la page) puis converties en UTC.
+    """
+    if value is None:
+        return get_current_local_iso8601()
+    txt = str(value).strip()
+    if not txt:
+        return get_current_local_iso8601()
+    # Déjà au format JW Library strict ?
+    try:
+        datetime.strptime(txt, "%Y-%m-%dT%H:%M:%SZ")
+        return txt
+    except ValueError:
+        pass
+    iso = txt[:-1] + "+00:00" if txt.endswith("Z") else txt
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        print(f"⚠️ Date LastModified illisible ({txt!r}) — utilisation de l'heure UTC actuelle.")
+        return get_current_local_iso8601()
+    if dt.tzinfo is None:
+        # Heure locale saisie par l'utilisateur -> conversion en UTC.
+        dt = dt.astimezone().astimezone(timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def copy_db_pragmas(src_conn, dst_conn):
+    """Recopie user_version et application_id de la base d'origine.
+
+    PRAGMA user_version vaut 16 dans les sauvegardes JW Library actuelles
+    (c'est le 'schemaVersion' du manifest). Une base créée à neuf vaut 0,
+    ce qui la rend invalide aux yeux de JW Library (plus de sauvegarde ni
+    de restauration possible ensuite). On recopie donc la valeur de la
+    base source plutôt que de la coder en dur : le correctif suivra
+    automatiquement les futures versions du schéma.
+    """
+    for pragma in ("user_version", "application_id"):
+        try:
+            valeur = src_conn.execute(f"PRAGMA {pragma}").fetchone()[0]
+            dst_conn.execute(f"PRAGMA {pragma} = {int(valeur)}")
+            print(f"🔖 PRAGMA {pragma} copié depuis la base d'origine : {valeur}")
+        except Exception as e:
+            print(f"⚠️ Impossible de copier PRAGMA {pragma} : {e}")
+
+
+def finalize_lastmodified(merged_db_path, merge_date):
+    """Écrit LastModified au format JW Library (…Z) dans la base fusionnée.
+
+    À appeler en toute fin de fusion : les triggers recopiés depuis la base
+    d'origine mettent LastModified à jour à chaque insertion/modification,
+    donc la valeur écrite en début de fusion serait écrasée. La table ne
+    doit contenir qu'une seule ligne (comme dans une sauvegarde JW Library).
+
+    Subtilité (testée le 27/12/2026) : les triggers de protection
+    TR_Raise_Error_Before_Insert/Delete_LastModified interdisent tout
+    INSERT et tout DELETE dans LastModified. Si la ligne existe déjà, un
+    simple UPDATE suffit. Si la table est vide (cas d'une base neuve),
+    on retire temporairement ces deux seuls garde-fous, on insère la date,
+    puis on les recrée à l'identique avant de fermer.
+    """
+    valeur = to_jw_lastmodified(merge_date)
+    with sqlite3.connect(merged_db_path, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        nb = conn.execute("SELECT COUNT(*) FROM LastModified").fetchone()[0]
+        if nb:
+            conn.execute("UPDATE LastModified SET LastModified = ?", (valeur,))
+        else:
+            garde_fous = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+                "AND name IN ('TR_Raise_Error_Before_Insert_LastModified', "
+                "             'TR_Raise_Error_Before_Delete_LastModified')"
+            ).fetchall()
+            for nom, _sql in garde_fous:
+                conn.execute(f"DROP TRIGGER IF EXISTS {nom}")
+            try:
+                conn.execute(
+                    "INSERT INTO LastModified (LastModified) VALUES (?)", (valeur,))
+            finally:
+                for _nom, sql_garde_fou in garde_fous:
+                    if sql_garde_fou:
+                        conn.execute(sql_garde_fou)
+        conn.commit()
+    print(f"🕒 LastModified final (format JW Library) : {valeur}")
+    return valeur
+
+
+def verify_merged_db_like_jwlibrary(db_path, base_db_path):
+    """Contrôle qualité avant livraison : la base fusionnée doit ressembler
+    à une sauvegarde JW Library d'origine (même user_version, mêmes triggers,
+    LastModified au format …Z, intégrité OK). Lève une exception sinon,
+    pour ne jamais livrer silencieusement une base que JW Library refuserait.
+    """
+    def _snapshot(path):
+        with sqlite3.connect(path, timeout=30) as c:
+            uv = c.execute("PRAGMA user_version").fetchone()[0]
+            triggers = sorted(r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"))
+            try:
+                lm = [r[0] for r in c.execute("SELECT LastModified FROM LastModified")]
+            except Exception:
+                lm = []
+            integrity = c.execute("PRAGMA integrity_check").fetchone()[0]
+        return uv, triggers, lm, integrity
+
+    uv_src, trig_src, _, _ = _snapshot(base_db_path)
+    uv_dst, trig_dst, lm_dst, integrity = _snapshot(db_path)
+    problemes = []
+    if uv_dst != uv_src:
+        problemes.append(f"PRAGMA user_version = {uv_dst} (attendu {uv_src})")
+    if trig_dst != trig_src:
+        manquants = [t for t in trig_src if t not in trig_dst]
+        en_plus = [t for t in trig_dst if t not in trig_src]
+        problemes.append(f"triggers différents (manquants={manquants}, en plus={en_plus})")
+    if len(lm_dst) != 1:
+        problemes.append(f"LastModified contient {len(lm_dst)} ligne(s) (attendu 1)")
+    else:
+        try:
+            datetime.strptime(lm_dst[0], "%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            problemes.append(f"LastModified pas au format JW Library …Z : {lm_dst[0]!r}")
+    if integrity != "ok":
+        problemes.append(f"PRAGMA integrity_check = {integrity}")
+    print(f"🔍 Contrôle qualité JW Library : user_version={uv_dst}, "
+          f"triggers={len(trig_dst)}/{len(trig_src)}, LastModified={lm_dst}, "
+          f"integrity_check={integrity}")
+    if problemes:
+        raise RuntimeError(
+            "La base fusionnée ne ressemble pas à une sauvegarde JW Library : "
+            + " ; ".join(problemes))
+    print("✅ Contrôle qualité JW Library : OK")
 
 
 def checkpoint_db(db_path):
@@ -217,6 +377,21 @@ def create_merged_schema(merged_db_path, base_db_path):
     # Appel à checkpoint_db (supposée définie/importée)
     checkpoint_db(base_db_path)
 
+    # ─── CORRECTION 27/12/2026 ────────────────────────────────────────────────
+    # Avant : on sautait la table LastModified ET tous les triggers dont le
+    # SQL contient "LastModified" (les 23 triggers TR_Update_LastModified_*,
+    # TR_Raise_Error_Before_*_LastModified...), et PRAGMA user_version restait
+    # à 0. Résultat : base fusionnée rejetée par JW Library (plus aucune
+    # sauvegarde/restauration possible ensuite, sans message d'erreur).
+    # Maintenant : on recopie TOUT le schéma de la base d'origine — tables,
+    # index, vues ET triggers — plus user_version/application_id.
+    # Les triggers sont créés EN DERNIER pour ne pas se déclencher pendant
+    # la copie du schéma (notamment la protection qui interdit d'insérer
+    # dans LastModified autrement que par UPDATE).
+    # ──────────────────────────────────────────────────────────────────────────
+    schema_items = []
+    user_version_src = None
+    application_id_src = None
     try:
         # Correction: Utilisation de 'with' pour src_conn
         with sqlite3.connect(base_db_path, timeout=5) as src_conn:
@@ -227,6 +402,8 @@ def create_merged_schema(merged_db_path, base_db_path):
                 "AND name NOT LIKE 'sqlite_%'"
             )
             schema_items = src_cursor.fetchall()
+            user_version_src = src_cursor.execute("PRAGMA user_version").fetchone()[0]
+            application_id_src = src_cursor.execute("PRAGMA application_id").fetchone()[0]
     except Exception as e:
         print(f"Erreur lors de la lecture du schéma de {base_db_path}: {e}")
         return  # Ou gérer l'erreur de manière appropriée
@@ -237,10 +414,12 @@ def create_merged_schema(merged_db_path, base_db_path):
             merged_conn.execute("PRAGMA busy_timeout = 5000")
             merged_cursor = merged_conn.cursor()
 
-            for obj_type, name, sql in schema_items:
-                if (obj_type == 'table' and name == "LastModified") or \
-                        (obj_type == 'trigger' and "LastModified" in sql):
-                    continue
+            # 1) Tables, vues et index d'abord (la table LastModified d'origine
+            #    est recopiée telle quelle, plus de CREATE TABLE maison).
+            # 2) Triggers en dernier : ils ne doivent pas se déclencher
+            #    pendant la création du schéma.
+            ordered = sorted(schema_items, key=lambda it: 1 if it[0] == 'trigger' else 0)
+            for obj_type, name, sql in ordered:
                 if sql:
                     try:
                         merged_cursor.execute(sql)
@@ -248,12 +427,16 @@ def create_merged_schema(merged_db_path, base_db_path):
                         print(f"Erreur lors de la création de {obj_type} '{name}': {e}")
             merged_conn.commit()
 
-            try:
-                merged_cursor.execute("DROP TABLE IF EXISTS LastModified")
-                merged_cursor.execute("CREATE TABLE LastModified (LastModified TEXT NOT NULL)")
-            except Exception as e:
-                print(f"Erreur lors de la création de la table LastModified: {e}")
+            # PRAGMA de la base d'origine (user_version = 16 actuellement).
+            if user_version_src is not None:
+                merged_cursor.execute(f"PRAGMA user_version = {int(user_version_src)}")
+            if application_id_src is not None:
+                merged_cursor.execute(f"PRAGMA application_id = {int(application_id_src)}")
             merged_conn.commit()
+            print(f"🔖 Schéma recopié depuis {base_db_path} : "
+                  f"{len(schema_items)} objets (dont "
+                  f"{sum(1 for t, _, _ in schema_items if t == 'trigger')} triggers), "
+                  f"user_version={user_version_src}, application_id={application_id_src}")
 
             merged_cursor.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='PlaylistItemMediaMap'"
@@ -2316,7 +2499,12 @@ def merge_data():
         local_datetime = payload.get("local_datetime")
         print(f"local_datetime reçu du client : {local_datetime}")
         if local_datetime:
-            merge_date = local_datetime if len(local_datetime) > 16 else local_datetime + ":00"
+            # CORRECTION 27/12/2026 : la page envoie l'heure LOCALE de
+            # l'utilisateur ("2026-12-25T18:27") ; JW Library attend le format
+            # UTC "...Z". Conversion centralisée dans to_jw_lastmodified().
+            # Elle sera réécrite en fin de fusion par finalize_lastmodified()
+            # car les triggers recopiés la mettent à jour pendant la fusion.
+            merge_date = to_jw_lastmodified(local_datetime)
         else:
             merge_date = get_current_local_iso8601()
 
@@ -2534,13 +2722,23 @@ def merge_data():
                 print("✅ Aucun GUID dupliqué détecté après fusion")
 
         # Gestion spécifique de LastModified
-        conn = sqlite3.connect(merged_db_path)
-        cursor = conn.cursor()
-
-        cursor.execute("DELETE FROM LastModified")
-        cursor.execute("INSERT INTO LastModified (LastModified) VALUES (?)", (merge_date,))
-        conn.commit()
-        conn.close()
+        # CORRECTION 27/12/2026 : DELETE+INSERT ne fonctionnerait plus, car le
+        # trigger TR_Raise_Error_Before_Insert_LastModified (recopié depuis la
+        # base d'origine) interdit les INSERT dans LastModified. On passe donc
+        # par un UPDATE (autorisé), au format JW Library "...Z". La valeur sera
+        # réécrite en fin de fusion (voir finalize_lastmodified plus bas).
+        with sqlite3.connect(merged_db_path, timeout=30) as conn_lm:
+            conn_lm.execute("PRAGMA busy_timeout = 5000")
+            nb_lm = conn_lm.execute("SELECT COUNT(*) FROM LastModified").fetchone()[0]
+            if nb_lm:
+                conn_lm.execute(
+                    "UPDATE LastModified SET LastModified = ?", (merge_date,))
+            else:
+                # Table encore vide : la date sera écrite en fin de fusion
+                # par finalize_lastmodified() (qui sait contourner les
+                # garde-fous le temps d'un INSERT). Inutile d'écrire ici.
+                print("ℹ️ LastModified encore vide à ce stade — écriture en fin de fusion.")
+            conn_lm.commit()
 
         try:
             note_mapping = create_note_mapping(merged_db_path, file1_db, file2_db)
@@ -3389,6 +3587,23 @@ def merge_data():
             else:
                 print("⚠️ AUCUN lien détecté — suppression des orphelins annulée pour éviter perte de données")
 
+        # ─── CORRECTION 27/12/2026 : finalisation JW Library ──────────────────
+        # 1) Les triggers recopiés ont mis LastModified à jour pendant toute la
+        #    fusion : on réécrit la date de fusion au format "...Z".
+        # 2) VACUUM INTO a été fait AVANT cette étape dans l'ancien code et
+        #    copie user_version/triggers (vérifié), mais on re-vérifie ici sur
+        #    le fichier réellement livré et on corrige les PRAGMA si besoin.
+        # 3) Contrôle qualité : en cas d'écart avec la base d'origine, la
+        #    fusion échoue avec un message clair plutôt que de livrer une
+        #    base cassée que JW Library refuserait ensuite en silence.
+        finalize_lastmodified(final_db_dest, merge_date)
+        with sqlite3.connect(final_db_dest, timeout=30) as conn_fix:
+            conn_fix.execute("PRAGMA busy_timeout = 5000")
+            with sqlite3.connect(base_db_path, timeout=30) as conn_src_fix:
+                copy_db_pragmas(conn_src_fix, conn_fix)
+            conn_fix.commit()
+        verify_merged_db_like_jwlibrary(final_db_dest, base_db_path)
+
         # 5️⃣ Retour JSON final
         final_result = {
             "merged_file": os.path.basename(final_db_dest),
@@ -3560,6 +3775,18 @@ def index():
         status=200,
         mimetype='application/json'
     )
+
+
+@app.route("/version")
+def version_info():
+    """Affiche la version du serveur en ligne (à vérifier après déploiement)."""
+    return jsonify({
+        "version": APP_VERSION,
+        "date": APP_VERSION_DATE,
+        "notes": APP_VERSION_NOTES,
+        "statut": "✅ Serveur en ligne — pensez à comparer la version "
+                  "affichée ici avec celle attendue (2.0.0 du 27/12/2026).",
+    })
 
 
 # Fichier local pour stocker les stats

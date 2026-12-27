@@ -477,6 +477,7 @@
     <img src="images/Logo KM.png" alt="Logo KM" class="footer-logo">
   </a>
   <span id="footer-copy" class="footer-text"></span>
+  <span id="app-version" class="footer-text" style="display:block; font-size:0.85em; opacity:0.85;"></span>
 </footer>
 
 
@@ -486,6 +487,8 @@
   const supabase = createClient("https://mngggybayjooqkzbhvqy.supabase.co", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1uZ2dneWJheWpvb3FremJodnF5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3MjY2MTU3NDgsImV4cCI6MjA0MjE5MTc0OH0.lnOqnq1AwN41g4xJ5O9oNIPBQqXYJkSrRhJ3osXtcsk");
 
   const BASE_URL = "https://web-production-a18d.up.railway.app/";
+  // Version de la page (à incrémenter en même temps que APP_VERSION dans server.py)
+  const APP_VERSION_PAGE = "2.0.0 du 27/12/2026";
   let currentProgress = 0;
 
    async function updateProgress(targetPercent, message, step) {
@@ -698,8 +701,8 @@
       await collectMedia(zip1, media1);
       await collectMedia(zip2, media2);
 
-      const hashSet1 = new Set(media1.map(m => m.hash));
-      const uniqueMedia2 = media2.filter(m => !hashSet1.has(m.hash));
+      const nameSet1 = new Set(media1.map(m => m.name.toLowerCase()));
+      const uniqueMedia2 = media2.filter(m => !nameSet1.has(m.name.toLowerCase()));
       const combinedMedia = [...media1, ...uniqueMedia2];
 
       window.mediaToInclude = await Promise.all(
@@ -1357,7 +1360,25 @@
   window.addEventListener("DOMContentLoaded", () => {
     const savedLang = localStorage.getItem('preferredLang') || 'fr';
     switchLanguage(savedLang);
+    afficherVersions();
   });
+
+  // Affiche en bas de page la version de la page + celle du serveur en ligne,
+  // pour vérifier d'un coup d'œil que le déploiement est bien à jour.
+  async function afficherVersions() {
+    const el = document.getElementById('app-version');
+    if (!el) return;
+    el.textContent = `Version page : ${APP_VERSION_PAGE} — serveur : vérification…`;
+    try {
+      const res = await fetch(`${BASE_URL}/version?t=${Date.now()}`, { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      el.textContent = `Version page : ${APP_VERSION_PAGE} · Serveur en ligne : v${data.version} (${data.date})`;
+      el.title = data.notes || "";
+    } catch (e) {
+      el.textContent = `Version page : ${APP_VERSION_PAGE} · Serveur : injoignable (${e.message})`;
+    }
+  }
 
    window.startMerge = startMerge;  // 👈 expose la fonction pour le HTML
    window.switchLanguage = switchLanguage;
