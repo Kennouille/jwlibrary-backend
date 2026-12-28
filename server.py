@@ -38,19 +38,26 @@ app = Flask(__name__)
 app.config['PROPAGATE_EXCEPTIONS'] = True
 CORS(app, origins=["https://jwmerge.netlify.app"])
 
+# Plafond d'upload explicite et cohérent avec la page (300 Mo combinés pour
+# les deux userData.db + marge multipart). Sans cette ligne, Flask n'a pas de
+# limite codée ; on la pose ici pour avoir un message clair plutôt qu'un
+# blocage silencieux en cas de très gros fichier. (28/12/2026)
+app.config['MAX_CONTENT_LENGTH'] = 400 * 1024 * 1024
+
 # ─── VERSION DU SERVEUR ───────────────────────────────────────────────────────
 # À incrémenter à chaque déploiement important. Pour vérifier que le serveur
 # en ligne utilise bien la dernière version, ouvrir dans le navigateur :
 #   https://web-production-a18d.up.railway.app/version
 # (ou l'URL de ton service Render/Railway) : la page doit afficher
 # "version": "2.0.0" et le résumé du correctif du 27/12/2026.
-APP_VERSION = "2.0.0"
-APP_VERSION_DATE = "2026-12-27"
+APP_VERSION = "2.0.1"
+APP_VERSION_DATE = "2026-12-28"
 APP_VERSION_NOTES = (
-    "Correctif fusion JW Library : les 23 triggers LastModified et "
-    "PRAGMA user_version (schemaVersion) de la sauvegarde d'origine sont "
-    "recopiés dans la base fusionnée ; LastModified est écrit au format "
-    "UTC ...Z ; contrôle qualité avant livraison du fichier."
+    "v2.0.1 (28/12/2026) : seuil de taille relevé (page 95 Mo -> 300 Mo "
+    "combinés, serveur 400 Mo) pour les grosses sauvegardes. Inclut le "
+    "correctif v2.0.0 : les 23 triggers LastModified et PRAGMA user_version "
+    "(schemaVersion) sont recopiés ; LastModified au format UTC ...Z ; "
+    "contrôle qualité avant livraison."
 )
 
 UPLOAD_FOLDER = "uploads"

@@ -488,7 +488,7 @@
 
   const BASE_URL = "https://web-production-a18d.up.railway.app/";
   // Version de la page (à incrémenter en même temps que APP_VERSION dans server.py)
-  const APP_VERSION_PAGE = "2.0.0 du 27/12/2026";
+  const APP_VERSION_PAGE = "2.0.1 du 28/12/2026";
   let currentProgress = 0;
 
    async function updateProgress(targetPercent, message, step) {
@@ -673,9 +673,16 @@
       const userData1 = await zip1.file("userData.db").async("blob");
       const userData2 = await zip2.file("userData.db").async("blob");
 
-      const maxCombinedSize = 95 * 1024 * 1024;
+      // CORRECTION 28/12/2026 : l'ancienne limite de 95 Mo combinés bloquait
+      // des utilisateurs dont les deux sauvegardes dépassaient ce seuil,
+      // alors que le serveur (Flask/Railway) n'a aucun plafond de ce type.
+      // On relève le seuil à 300 Mo combinés (garde-fou navigateur/RAM),
+      // et on affiche les tailles réelles pour faciliter le diagnostic.
+      const fmtMo = (octets) => (octets / (1024 * 1024)).toFixed(1) + " Mo";
+      console.log(`Tailles userData.db — fichier 1 : ${fmtMo(userData1.size)}, fichier 2 : ${fmtMo(userData2.size)}, combiné : ${fmtMo(userData1.size + userData2.size)}`);
+      const maxCombinedSize = 300 * 1024 * 1024;
       if (userData1.size + userData2.size > maxCombinedSize) {
-        throw new Error("Les fichiers userData.db sont trop volumineux (plus de 95MB combinés).");
+        throw new Error(`Les fichiers userData.db sont trop volumineux : ${fmtMo(userData1.size)} + ${fmtMo(userData2.size)} = ${fmtMo(userData1.size + userData2.size)} (limite ${fmtMo(maxCombinedSize)} combinés).`);
       }
 
       const mediaExtensions = [".jpg", ".jpeg", ".png", ".mp4"];
